@@ -10,7 +10,7 @@
     window.lampa_newyear_ready = true;
 
     var ID = 'newyear_clip';
-    var VERSION = '9';
+    var VERSION = '10';
     var CLIP = 'https://fikus-sup4ik.github.io/lampa-newyear/clip.mp4';
     var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 2.5l4.5 6H14l4 5h-3l4.5 5.5h-15L9 13.5H6l4-5H7.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 19v3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
 
@@ -55,7 +55,7 @@
         var LENGTH = 38000;
         var PATIENCE = 12000;       // сколько ждать ролик, прежде чем показать кадры
         var OFFER = 30000;          // за сколько до начала ролика предлагать
-        var INVITE = 600000;        // за сколько до полуночи спросить, смотреть ли сейчас или в назначенное время
+        var INVITE = 600000;        // за сколько до полуночи спросить, показать ли ролик в назначенное время
         var ANSWER = 45000;         // сколько ждать ответа
         var GREET = 600000;         // столько после полуночи ещё поздравляем, если ролик пропустили
         var FINALE = 90000;         // сколько держать заставку
@@ -123,7 +123,7 @@
             return date.getFullYear() + (date.getMonth() === 11 ? 1 : 0);
         }
 
-        /** Что зритель ответил про эту полночь: later, no, seen (уже посмотрел) или ничего */
+        /** Что зритель ответил про эту полночь: later, no или ничего */
         function plan() {
             var saved = Lampa.Storage.get(ID + '_plan', '{}');
 
@@ -169,7 +169,7 @@
                 return ask(true);
             }
 
-            if (offered === next || answer === 'no' || answer === 'seen') return;
+            if (offered === next || answer === 'no') return;
 
             if (answer === 'later') {
                 if (!warm) warm = makeClip();
@@ -215,9 +215,10 @@
             write(timer, (plan() === 'later' ? '🎄 ✓ ' : '🎄 ') + pad(Math.floor(seconds / 3600)) + ':' + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60));
         }
 
-        /** Касание по таймеру или кнопка в настройках */
+        /** Касание по таймеру. В январе назначать уже нечего, сразу показываем ролик */
         function touch() {
             if (root) return;
+            if (new Date(now()).getMonth() !== 11) return showNow();
 
             var left = nextYear() - now();
 
@@ -297,17 +298,17 @@
 
         // ---------------------------------------------------------- Предложение
 
-        /** Сейчас или в назначенное время. Окошко открывает зритель или, за десять минут до полуночи, мы сами */
+        /** Показать ли ролик в назначенное время. Окошко открывает зритель или, за десять минут до полуночи, мы сами */
         function ask(invitation) {
             var date = new Date(now());
             var answer = plan();
-            var choices = [[t('now'), watchNow]];
+            var choices = [];
 
             open(nextYear());
             askedAt = invitation ? Date.now() : 0;
             stage = 'ask';
 
-            if (date.getMonth() === 11) choices.push([(answer === 'later' ? '✓ ' : '') + t(date.getDate() === 31 ? 'later' : 'later_date'), function () {
+            choices.push([(answer === 'later' ? '✓ ' : '') + t(date.getDate() === 31 ? 'later' : 'later_date'), function () {
                 setPlan('later');
                 close();
                 Lampa.Noty.show('🎄 ' + t('planned'));
@@ -319,14 +320,22 @@
             }]);
             else choices.push([t('close'), close]);
 
-            showCard(t(answer === 'later' ? 'planned' : 'choose'), choices, invitation || answer === 'later' ? 1 : 0);
+            showCard(t(answer === 'later' ? 'planned' : 'choose'), choices, 0);
         }
 
-        function watchNow() {
-            // Перед самой полуночью второй раз ролик не нужен, останется салют
-            if (nextYear() - now() <= INVITE) setPlan('seen');
-            practice = true;
-            midnight = now() + LENGTH + 2000;
+        /** Кнопка в настройках */
+        function showNow() {
+            if (root) return;
+
+            open(now());
+            if (childProfile()) return finale();
+
+            var next = nextYear();
+
+            // До настоящего показа меньше минуты: сразу он и будет
+            practice = next - now() > LENGTH + OFFER;
+            midnight = practice ? now() + LENGTH + 2000 : next;
+            if (!practice) offered = next;
             start();
         }
 
@@ -569,6 +578,9 @@
 
             var left = midnight - now();
 
+            // Проверка не должна помешать настоящему показу
+            if (practice && nextYear() - now() <= LENGTH + 3000) return close();
+
             if (stage === 'ask') {
                 // Не ответили: уходим, перед самым роликом напомним ещё раз
                 if (left <= LENGTH + OFFER || askedAt && Date.now() - askedAt > ANSWER) close();
@@ -592,7 +604,6 @@
             }
 
             if (left <= 0) {
-                if (practice && plan() === 'seen') return close();
                 if (!practice) setPlan('');
 
                 return finale();
@@ -725,7 +736,7 @@
             },
 
             /** Показать сейчас всё, как будет 31 декабря */
-            show: touch,
+            show: showNow,
 
             status: status
         };
@@ -737,10 +748,9 @@
             soon: ['Ролик включится сам через % с и закончится ровно в полночь', 'Ролик увімкнеться сам через % с і закінчиться рівно опівночі', 'The clip starts by itself in % s and ends right at midnight'],
             tap: ['Нажмите OK, чтобы включить звук', 'Натисніть OK, щоб увімкнути звук', 'Press OK to turn the sound on'],
             status: ['Время в Lampa: %1. До ролика: %2 дн. %3 ч %4 мин', 'Час у Lampa: %1. До ролика: %2 дн. %3 год %4 хв', 'Time in Lampa: %1. Until the clip: %2 d %3 h %4 min'],
-            now: ['Смотреть сейчас', 'Дивитися зараз', 'Watch now'],
-            later: ['В 23:59:22', 'О 23:59:22', 'At 23:59:22'],
-            later_date: ['31 декабря в 23:59:22', '31 грудня о 23:59:22', 'December 31 at 23:59:22'],
-            choose: ['Можно сейчас, а можно в 23:59:22: тогда ролик закончится ровно в полночь', 'Можна зараз, а можна о 23:59:22: тоді ролик закінчиться рівно опівночі', 'Now, or at 23:59:22 so that it ends right at midnight'],
+            later: ['Смотреть в 23:59:22', 'Дивитися о 23:59:22', 'Watch at 23:59:22'],
+            later_date: ['Смотреть 31 декабря в 23:59:22', 'Дивитися 31 грудня о 23:59:22', 'Watch on December 31 at 23:59:22'],
+            choose: ['Ролик закончится ровно в полночь. Lampa должна быть открыта', 'Ролик закінчиться рівно опівночі. Lampa має бути відкрита', 'The clip ends right at midnight. Keep Lampa open'],
             planned: ['Ролик включится сам 31 декабря в 23:59:22. Lampa должна быть открыта', 'Ролик увімкнеться сам 31 грудня о 23:59:22. Lampa має бути відкрита', 'The clip starts by itself on December 31 at 23:59:22. Keep Lampa open'],
             cancel: ['Отменить показ', 'Скасувати показ', 'Cancel it'],
             close: ['Закрыть', 'Закрити', 'Close'],
