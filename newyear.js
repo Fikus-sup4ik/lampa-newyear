@@ -10,7 +10,7 @@
     window.lampa_newyear_ready = true;
 
     var ID = 'newyear_clip';
-    var VERSION = '8';
+    var VERSION = '9';
     var CLIP = 'https://fikus-sup4ik.github.io/lampa-newyear/clip.mp4';
     var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 2.5l4.5 6H14l4 5h-3l4.5 5.5h-15L9 13.5H6l4-5H7.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 19v3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
 
@@ -55,6 +55,8 @@
         var LENGTH = 38000;
         var PATIENCE = 12000;       // сколько ждать ролик, прежде чем показать кадры
         var OFFER = 30000;          // за сколько до начала ролика предлагать
+        var INVITE = 600000;        // за сколько до полуночи спросить, смотреть ли сейчас или в назначенное время
+        var ANSWER = 45000;         // сколько ждать ответа
         var GREET = 600000;         // столько после полуночи ещё поздравляем, если ролик пропустили
         var FINALE = 90000;         // сколько держать заставку
 
@@ -93,6 +95,10 @@
         var playedAt = 0;
         var finaleAt = 0;
         var timer = null;
+        var invited = 0;            // про какую полночь уже спрашивали
+        var askedAt = 0;            // когда спросили сами. 0, если окошко открыл зритель
+        var practice = false;       // ролик смотрят раньше времени
+        var warm = null;            // ролик, загруженный заранее
         var stills = [];
         var films = [];             // что играло под нами и поставлено на паузу
         var saver = false;
@@ -117,6 +123,17 @@
             return date.getFullYear() + (date.getMonth() === 11 ? 1 : 0);
         }
 
+        /** Что зритель ответил про эту полночь: later, no, seen (уже посмотрел) или ничего */
+        function plan() {
+            var saved = Lampa.Storage.get(ID + '_plan', '{}');
+
+            return (saved && saved.year === newYear() && saved.answer) || '';
+        }
+
+        function setPlan(answer) {
+            Lampa.Storage.set(ID + '_plan', { year: newYear(), answer: answer });
+        }
+
         function watch() {
             // document.hidden не смотрим: на телефоне после смены времени он может остаться включённым
             paintTimer();
@@ -125,24 +142,43 @@
             var next = nextYear();
             var left = next - now();
             var last = new Date(new Date(now()).getFullYear(), 0, 1).getTime();
+            var answer = plan();
 
             if (now() - last < GREET) {
-                next = last;
-                left = last - now();
-            } else if (left > LENGTH + OFFER) {
-                // Часы могли перевести назад, тогда предложим снова
-                offered = 0;
-                return;
+                if (offered === last) return;
+
+                offered = last;
+                setPlan('');
+                if (answer === 'no' || !enabled('_on') && !answer) return;
+
+                open(last);
+                return finale();
             }
 
-            if (offered === next || !enabled('_on')) return;
+            // Часы могли перевести назад, тогда спросим снова
+            if (left > LENGTH + OFFER) offered = 0;
+            if (left > INVITE) invited = 0;
+
             // В ролике есть сцены из взрослых фильмов: детям только салют в полночь
-            if (left > 0 && childProfile()) return;
+            if (left > INVITE || childProfile()) return;
+
+            if (left > LENGTH + OFFER) {
+                if (answer || invited === next || !enabled('_on')) return;
+
+                invited = next;
+                return ask(true);
+            }
+
+            if (offered === next || answer === 'no' || answer === 'seen') return;
+
+            if (answer === 'later') {
+                if (!warm) warm = makeClip();
+                if (left > LENGTH + 3000) return;
+            } else if (!enabled('_on')) return;
 
             offered = next;
             open(next);
-            if (left <= 0) finale();
-            else if (left <= LENGTH) start();
+            if (answer === 'later' || left <= LENGTH) start();
             else offer();
         }
 
@@ -165,7 +201,7 @@
                 timer = el('div', 'lny-timer', document.body);
                 timer.addEventListener('click', function (event) {
                     event.stopPropagation();
-                    rehearse();
+                    touch();
                 });
             }
 
@@ -176,16 +212,28 @@
 
             if (after) return write(timer, '🎄 ' + date.getFullYear());
 
-            write(timer, '🎄 ' + pad(Math.floor(seconds / 3600)) + ':' + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60));
+            write(timer, (plan() === 'later' ? '🎄 ✓ ' : '🎄 ') + pad(Math.floor(seconds / 3600)) + ':' + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60));
         }
 
-        function rehearse() {
+        /** Касание по таймеру или кнопка в настройках */
+        function touch() {
             if (root) return;
 
-            open(now() + LENGTH + 6000);
+            var left = nextYear() - now();
+
+            if (childProfile()) {
+                open(now());
+                finale();
+            } else if (left <= LENGTH + OFFER) {
+                // До полуночи меньше минуты: выбирать уже не из чего
+                setPlan('');
+                offered = 0;
+                open(nextYear());
+                offered = midnight;
+                if (left <= LENGTH) start();
+                else offer();
+            } else ask(false);
             paintTimer();
-            if (childProfile()) finale();
-            else offer();
         }
 
         /** Для настроек: что плагин думает о времени. По этой строке видно, если у телевизора сбиты часы */
@@ -227,6 +275,7 @@
             root = null;
             parts = {};
             stage = '';
+            practice = false;
 
             if (saver) Lampa.Screensaver.enable();
             films.forEach(function (video) {
@@ -248,63 +297,118 @@
 
         // ---------------------------------------------------------- Предложение
 
-        function offer() {
-            var card = parts.card = el('div', 'lny__card', root);
-            var picked = 0;
+        /** Сейчас или в назначенное время. Окошко открывает зритель или, за десять минут до полуночи, мы сами */
+        function ask(invitation) {
+            var date = new Date(now());
+            var answer = plan();
+            var choices = [[t('now'), watchNow]];
 
+            open(nextYear());
+            askedAt = invitation ? Date.now() : 0;
+            stage = 'ask';
+
+            if (date.getMonth() === 11) choices.push([(answer === 'later' ? '✓ ' : '') + t(date.getDate() === 31 ? 'later' : 'later_date'), function () {
+                setPlan('later');
+                close();
+                Lampa.Noty.show('🎄 ' + t('planned'));
+            }]);
+
+            if (invitation || answer === 'later') choices.push([t(invitation ? 'no' : 'cancel'), function () {
+                setPlan('no');
+                close();
+            }]);
+            else choices.push([t('close'), close]);
+
+            showCard(t(answer === 'later' ? 'planned' : 'choose'), choices, invitation || answer === 'later' ? 1 : 0);
+        }
+
+        function watchNow() {
+            // Перед самой полуночью второй раз ролик не нужен, останется салют
+            if (nextYear() - now() <= INVITE) setPlan('seen');
+            practice = true;
+            midnight = now() + LENGTH + 2000;
+            start();
+        }
+
+        /** Последнее напоминание, если ответа не было: ролик включится сам */
+        function offer() {
             stage = 'offer';
             loadClip();
-            root.appendChild(card);
+            showCard('', [[t('yes'), start], [t('no'), function () {
+                setPlan('no');
+                close();
+            }]], 0);
+            tick();
+        }
+
+        function showCard(text, choices, picked) {
+            var card = parts.card = el('div', 'lny__card', root);
+
             el('div', 'lny__title', card).textContent = t('title');
             parts.about = el('div', 'lny__about', card);
+            write(parts.about, text);
 
             var row = el('div', 'lny__row', card);
-            var buttons = [[t('yes'), start], [t('no'), close]].map(function (item) {
+            var buttons = choices.map(function (item) {
                 var node = el('div', 'lny__button', row);
 
                 node.textContent = item[0];
-                node.addEventListener('click', item[1]);
+                node.addEventListener('click', function (event) {
+                    event.stopPropagation();
+                    item[1]();
+                });
 
-                return { node: node, run: item[1] };
+                return node;
             });
 
             function pick(number) {
-                picked = number;
-                buttons.forEach(function (item, index) {
-                    item.node.classList.toggle('lny__button--on', index === picked);
+                picked = Math.max(0, Math.min(buttons.length - 1, number));
+                buttons.forEach(function (node, index) {
+                    node.classList.toggle('lny__button--on', index === picked);
                 });
             }
 
-            pick(0);
+            function back() { pick(picked - 1); }
+            function forward() { pick(picked + 1); }
+
+            pick(picked);
             takeRemote({
-                left: function () { pick(0); },
-                right: function () { pick(1); },
-                up: function () {},
-                down: function () {},
-                enter: function () { buttons[picked].run(); }
+                left: back,
+                right: forward,
+                up: back,
+                down: forward,
+                enter: function () { choices[picked][1](); }
             });
-            tick();
         }
 
         // ---------------------------------------------------------- Ролик
 
-        /** Готовим ролик ещё во время предложения: на телефоне интернет бывает медленным */
-        function loadClip() {
-            tuned = false;
-            stills = [];
-            parts.screen = el('div', 'lny__screen', root);
-
-            var video = frame = el('video', 'lny__video', parts.screen);
+        function makeClip() {
+            var video = el('video', 'lny__video');
 
             video.setAttribute('playsinline', '');
             video.setAttribute('webkit-playsinline', '');
             video.preload = 'auto';
+            video.src = CLIP;
+            video.load();
+
+            return video;
+        }
+
+        /** Готовим ролик ещё во время предложения: на телефоне интернет бывает медленным */
+        function loadClip() {
+            var video = frame = warm || makeClip();
+
+            warm = null;
+            tuned = false;
+            stills = [];
+            parts.screen = el('div', 'lny__screen', root);
+            parts.screen.appendChild(video);
             video.onplaying = tune;
             video.onerror = function () {
                 if (frame === video) fail(video.error && video.error.code);
             };
-            video.src = CLIP;
-            video.load();
+            if (video.error) setTimeout(video.onerror, 0);
         }
 
         function play() {
@@ -465,6 +569,12 @@
 
             var left = midnight - now();
 
+            if (stage === 'ask') {
+                // Не ответили: уходим, перед самым роликом напомним ещё раз
+                if (left <= LENGTH + OFFER || askedAt && Date.now() - askedAt > ANSWER) close();
+                return;
+            }
+
             // Часы перевели, пока мы были на экране
             if (stage !== 'finale' && (left > LENGTH + OFFER + 5000 || left < -GREET - FINALE)) return close();
 
@@ -481,7 +591,12 @@
                 return;
             }
 
-            if (left <= 0) return finale();
+            if (left <= 0) {
+                if (practice && plan() === 'seen') return close();
+                if (!practice) setPlan('');
+
+                return finale();
+            }
 
             if (stage === 'wait' && left <= LENGTH) {
                 stage = 'video';
@@ -610,7 +725,7 @@
             },
 
             /** Показать сейчас всё, как будет 31 декабря */
-            show: rehearse,
+            show: touch,
 
             status: status
         };
@@ -622,8 +737,15 @@
             soon: ['Ролик включится сам через % с и закончится ровно в полночь', 'Ролик увімкнеться сам через % с і закінчиться рівно опівночі', 'The clip starts by itself in % s and ends right at midnight'],
             tap: ['Нажмите OK, чтобы включить звук', 'Натисніть OK, щоб увімкнути звук', 'Press OK to turn the sound on'],
             status: ['Время в Lampa: %1. До ролика: %2 дн. %3 ч %4 мин', 'Час у Lampa: %1. До ролика: %2 дн. %3 год %4 хв', 'Time in Lampa: %1. Until the clip: %2 d %3 h %4 min'],
+            now: ['Смотреть сейчас', 'Дивитися зараз', 'Watch now'],
+            later: ['В 23:59:22', 'О 23:59:22', 'At 23:59:22'],
+            later_date: ['31 декабря в 23:59:22', '31 грудня о 23:59:22', 'December 31 at 23:59:22'],
+            choose: ['Можно сейчас, а можно в 23:59:22: тогда ролик закончится ровно в полночь', 'Можна зараз, а можна о 23:59:22: тоді ролик закінчиться рівно опівночі', 'Now, or at 23:59:22 so that it ends right at midnight'],
+            planned: ['Ролик включится сам 31 декабря в 23:59:22. Lampa должна быть открыта', 'Ролик увімкнеться сам 31 грудня о 23:59:22. Lampa має бути відкрита', 'The clip starts by itself on December 31 at 23:59:22. Keep Lampa open'],
+            cancel: ['Отменить показ', 'Скасувати показ', 'Cancel it'],
+            close: ['Закрыть', 'Закрити', 'Close'],
             yes: ['Смотреть', 'Дивитися', 'Watch'],
-            no: ['Не сейчас', 'Не зараз', 'Not now'],
+            no: ['Не надо', 'Не треба', 'No, thanks'],
             wish: ['С Новым годом!', 'З Новим роком!', 'Happy New Year!'],
             set_on: ['Новогодний ролик', 'Новорічний ролик', 'New Year clip'],
             set_about: ['Ролик включится сам в 23:59:22', 'Ролик увімкнеться сам о 23:59:22', 'The clip starts by itself at 23:59:22'],
