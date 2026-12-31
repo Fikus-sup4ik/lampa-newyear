@@ -10,7 +10,8 @@
     window.lampa_newyear_ready = true;
 
     var ID = 'newyear_clip';
-    var VERSION = '5';
+    var VERSION = '6';
+    var PAGE = 'https://fikus-sup4ik.github.io/lampa-newyear/player.html';
     var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 2.5l4.5 6H14l4 5h-3l4.5 5.5h-15L9 13.5H6l4-5H7.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 19v3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
 
     function t(key) {
@@ -69,6 +70,63 @@
 
             setTimeout(check, 100);
         })();
+    }
+
+    /** То же, что YT.Player, но плеер живёт на нашей странице: внутри приложений YouTube напрямую отказывает */
+    function PagePlayer(place, options) {
+        var screen = el('iframe', '');
+        var time = 0;
+        var heard = 0;
+        var state = -1;
+        var duration = 0;
+        var volume = 100;
+        var api = {};
+
+        function listen(message) {
+            if (message.source !== screen.contentWindow || !message.data || !message.data.newyear) return;
+
+            var name = message.data.newyear;
+            var data = message.data.data;
+
+            if (name === 'time') {
+                time = data;
+                heard = Date.now();
+                return;
+            }
+            if (name === 'onReady') duration = data;
+            if (name === 'onStateChange') state = data;
+            if (options.events[name]) options.events[name]({ data: data });
+        }
+
+        ['playVideo', 'pauseVideo', 'seekTo', 'mute', 'unMute', 'setVolume'].forEach(function (name) {
+            api[name] = function () {
+                var args = [].slice.call(arguments);
+
+                if (name === 'setVolume') volume = args[0];
+                if (name === 'seekTo') {
+                    time = args[0];
+                    heard = Date.now();
+                }
+                if (screen.contentWindow) screen.contentWindow.postMessage({ newyear: name, args: args }, '*');
+            };
+        });
+        api.getVolume = function () { return volume; };
+        api.getDuration = function () { return duration; };
+        api.getCurrentTime = function () {
+            return time + (state === 1 && heard ? Math.min(1, (Date.now() - heard) / 1000) : 0);
+        };
+        api.destroy = function () {
+            window.removeEventListener('message', listen);
+            if (screen.parentNode) screen.parentNode.removeChild(screen);
+        };
+
+        window.addEventListener('message', listen);
+        screen.setAttribute('allow', 'autoplay; encrypted-media');
+        screen.setAttribute('frameborder', '0');
+        screen.src = PAGE + '?v=' + options.videoId;
+        place.parentNode.replaceChild(screen, place);
+
+        return api;
     }
 
     /** Плеер YouTube, который для Player ведёт себя как тег <video> */
@@ -157,18 +215,18 @@
             if (ready) api.pauseVideo();
         };
 
-        node.open = function (id) {
+        node.open = function (id, onPage) {
             var now = ++turn;
             var place = el('div', '', node);
 
-            withYoutube(function () {
+            (onPage ? function (ok) { ok(); } : withYoutube)(function () {
                 if (now !== turn) return;
 
                 var options = { autoplay: 0, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, modestbranding: 1, playsinline: 1, rel: 0 };
 
                 if (/^https?:/.test(location.origin || '')) options.origin = location.origin;
 
-                api = new window.YT.Player(place, {
+                api = new (onPage ? PagePlayer : window.YT.Player)(place, {
                     width: '100%',
                     height: '100%',
                     videoId: id,
@@ -258,7 +316,7 @@
         var QUIET = 30;             // громкость ролика под озвучкой, из 100
         var LENGTH = 38000;
         var VIDEO_END = 37.2;       // дальше YouTube показывает чужие ролики
-        var PATIENCE = 12000;       // сколько ждать, пока YouTube заиграет
+        var PATIENCE = 9000;        // сколько ждать, пока YouTube заиграет, прежде чем пробовать другой путь
         var OFFER = 30000;          // за сколько до начала ролика предлагать
         var GREET = 600000;         // столько после полуночи ещё поздравляем, если ролик пропустили
         var FINALE = 90000;         // сколько держать заставку
@@ -293,6 +351,8 @@
         var before = '';            // чей был пульт
         var frame = null;
         var tuned = false;
+        var ways = [];              // какими путями ещё не пробовали открыть YouTube: true через нашу страницу
+        var codes = [];             // чем кончились прошлые попытки
         var voice = null;
         var playedAt = 0;
         var finaleAt = 0;
@@ -453,10 +513,12 @@
         // ---------------------------------------------------------- Предложение
 
         function offer() {
-            var card = el('div', 'lny__card', root);
+            var card = parts.card = el('div', 'lny__card', root);
             var picked = 0;
 
             stage = 'offer';
+            loadClip();
+            root.appendChild(card);
             el('div', 'lny__title', card).textContent = t('title');
             parts.about = el('div', 'lny__about', card);
 
@@ -490,23 +552,24 @@
 
         // ---------------------------------------------------------- Ролик
 
-        /** Без единого нажатия браузер звук не даст: тогда ролик идёт без него и просит нажать OK */
-        function start() {
-            root.innerHTML = '';
-            root.classList.add('lny--full');
+        /** Готовим ролик ещё во время предложения: на телефоне YouTube открывается долго */
+        function loadClip() {
             alone = false;
-            stage = 'wait';
             tuned = false;
-
-            hushLampa();
-            parts.count = el('div', 'lny__count', root);
-            parts.trouble = el('div', 'lny__trouble', root);
+            codes = [];
+            // У приложений внутренний адрес, YouTube такие не любит: там сначала через нашу страницу
+            ways = location.protocol === 'https:' ? [false, true] : [true, false];
             parts.screen = el('div', 'lny__screen', root);
-            parts.corner = el('div', 'lny__corner', root);
-            parts.line = el('div', 'lny__line', root);
+            fit();
+            nextWay();
+        }
+
+        function nextWay() {
+            var mute = root.classList.contains('lny--mute');
 
             frame = makeFrame();
             frame.classList.add('lny__video--on');
+            frame.muted = mute;
             parts.screen.appendChild(frame);
             frame.onplaying = tune;
             frame.onended = dropFrame;
@@ -521,10 +584,29 @@
                 frame.muted = true;
                 frame.play();
             };
+            frame.open(VIDEO, ways.shift());
+            playedAt = Date.now();
+            if (stage === 'video') frame.play();
+        }
+
+        /** Без единого нажатия браузер звук не даст: тогда ролик идёт без него и просит нажать OK */
+        function start() {
+            if (parts.card) root.removeChild(parts.card);
+            parts.card = null;
+            root.classList.add('lny--full');
+            stage = 'wait';
+
+            hushLampa();
+            if (!parts.screen) loadClip();
+            el('div', 'lny__shade', root);
+            parts.count = el('div', 'lny__count', root);
+            parts.trouble = el('div', 'lny__trouble', root);
+            parts.corner = el('div', 'lny__corner', root);
+            parts.line = el('div', 'lny__line', root);
             root.addEventListener('click', loud);
-            fit();
-            frame.open(VIDEO);
-            prepareVoice();
+            if (alone) speakAlone();
+            else prepareVoice();
+            if (alone) write(parts.trouble, trouble());
 
             takeRemote({ left: loud, right: loud, up: loud, down: loud, enter: loud });
             tick();
@@ -556,11 +638,24 @@
         /** Без YouTube поздравления всё равно звучат. Причину пишем на экране: на телевизоре консоль не посмотреть */
         function fail(code) {
             dropFrame();
+            codes.push(code || 'network');
+            tuned = false;
+
+            if (ways.length) {
+                nextWay();
+                if (stage !== 'offer') prepareVoice();
+                return;
+            }
+
             root.classList.remove('lny--mute');
             alone = true;
             if (enabled('_voice')) voice = new Audio(VOICE);
+            write(parts.trouble, trouble());
             speakAlone();
-            if (parts.trouble) write(parts.trouble, t('trouble') + ' (' + (code || 'network') + ')');
+        }
+
+        function trouble() {
+            return t('trouble') + ' (' + codes.join(', ') + ')';
         }
 
         function dropFrame() {
@@ -644,7 +739,7 @@
         function speakAlone() {
             var time = position();
 
-            if (!voice || time < 0 || !voice.paused || voice.ended || time > LENGTH / 1000 - 0.5) return;
+            if (!voice || stage === 'offer' || time < 0 || !voice.paused || voice.ended || time > LENGTH / 1000 - 0.5) return;
 
             voice.currentTime = time;
 
@@ -892,8 +987,11 @@
             '.lny__button{display:inline-block;margin:.2em .4em;padding:.6em 1.5em;border-radius:.7em;font-size:1.3em;background:rgba(255,255,255,.12);cursor:pointer}',
             '.lny__button--on{background:#fff;color:#142033}',
             '.lny__count{position:absolute;left:0;top:50%;width:100%;font-size:14em;font-weight:700;line-height:1;-webkit-transform:translateY(-50%);transform:translateY(-50%)}',
-            '.lny__screen{position:absolute;opacity:0;pointer-events:none}',
-            '.lny--play .lny__screen{opacity:1}',
+            // Совсем прозрачный плеер браузер может не рисовать и потом, когда он уже играет. Поэтому прячем его шторкой
+            '.lny__screen{position:absolute;opacity:.01;pointer-events:none}',
+            '.lny--full .lny__screen{opacity:1}',
+            '.lny__shade{' + fullSize + 'background:#07101f}',
+            '.lny--play .lny__shade{visibility:hidden}',
             '.lny--play .lny__count{visibility:hidden}',
             '.lny--mute .lny__trouble{z-index:2;top:auto;bottom:20%;font-size:2em;opacity:1;text-shadow:0 0 .3em #000}',
             '.lny__corner{position:absolute;z-index:2;-webkit-transform:translateZ(0);transform:translateZ(0);right:1em;top:.8em;font-size:2.4em;font-weight:700;text-shadow:0 0 .3em #000;visibility:hidden}',
